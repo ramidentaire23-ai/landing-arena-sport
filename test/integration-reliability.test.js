@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const {fixture,input,context}=require('./helpers');
+const {fixture,input,context,signedOrderPost}=require('./helpers');
 const {createMaintenance}=require('../server/maintenance');
 const {createApp}=require('../server');
 
@@ -52,7 +52,8 @@ test('attribution observation time is retained with a valid fixture order',async
  const f=await fixture();t.after(f.close);
  const server=createApp({service:f.service,env:{},background:()=>{}}).listen(0);
  t.after(()=>new Promise(r=>server.close(r)));const observedAt=Date.now()-60000;
- const res=await fetch('http://localhost:'+server.address().port+'/api/orders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...input(),attribution:{utm_source:'facebook',utm_campaign:'fixture',observedAt}})});
+ const base='http://localhost:'+server.address().port;
+ const res=await signedOrderPost(base,{attribution:{utm_source:'facebook',utm_campaign:'fixture',observedAt}});
  assert.equal(res.status,201);
  const [{event_context:stored}]=await f.db.query('SELECT event_context FROM orders');
  assert.equal(stored.attribution_observed_at,new Date(observedAt).toISOString());

@@ -1,9 +1,12 @@
 'use strict';
-const {hash,UUID,publicReferences,priceOrder,metaEvent,eventDate,historyKey}=require('./domain');
+const {hash,isPlainObject,isUuid,isReceiptToken,normalizePhone,publicReferences,priceOrder,metaEvent,eventDate,historyKey}=require('./domain');
 const {createMaintenance}=require('./maintenance');
+const {createSecurity}=require('./security');
 function createOrderService({db,carrier,legacyCarrier=null,env=process.env,fetcher=fetch,now=()=>new Date()}){
  const accountKey=carrier.accountKey?.()||'current',legacyKey=legacyCarrier?.accountKey?.()||null;
  const referenceCacheKey='account:'+accountKey;
+ const security=createSecurity({db,env,fetcher,now});
+ const dedupWindowSec=()=>{const n=Number(env.ORDER_DEDUP_WINDOW_SEC);return Number.isFinite(n)&&n>=0?Math.floor(n):600;};
  function carrierFor(order){
   // Untagged orders predate account routing and belong to the retained old account.
   const key=order.carrierAccountKey||legacyKey||accountKey;
@@ -36,21 +39,54 @@ function createOrderService({db,carrier,legacyCarrier=null,env=process.env,fetch
  }
  function inputHash(input){
   const keys=['clientName','phone','variantId','quantity','wilayaId','deliveryType','stationCode','communeZip','address'];
-  return hash(JSON.stringify(keys.map(k=>input[k]??null))+hash(input.receiptToken));
+  return hash(JSON.stringify(keys.map(k=>{
+   const v=input[k];
+   return v===undefined||v===null?null:typeof v==='string'||typeof v==='number'||typeof v==='boolean'?v:'__invalid__';
+  }))+hash(input.receiptToken));
  }
- async function create(input,context){
-  if(!UUID.test(input.idempotencyKey||'')||!/^[a-zA-Z0-9_-]{43,128}$/.test(input.receiptToken||''))throw Object.assign(new Error('INVALID_REQUEST_ID'),{status:422});
+ function contentFingerprint(order,carrierAcct){
+  return JSON.stringify([
+   order.clientName.toLowerCase(),
+   order.phone,
+   order.variant.id,
+   order.quantity,
+   order.wilayaId,
+   order.deliveryType,
+   order.stationCode,
+   order.commune,
+   carrierAcct
+  ]);
+ }
+ async function create(input,context={}){
+  if(!isPlainObject(input))throw Object.assign(new Error('INVALID_BODY'),{status:400});
+  if(!isUuid(input.idempotencyKey)||!isReceiptToken(input.receiptToken))throw Object.assign(new Error('INVALID_REQUEST_ID'),{status:422});
   const id=input.idempotencyKey,requestHash=inputHash(input);
-  // Resolve retries before pricing/refetching: the original quote is immutable.
+  // Resolve retries before pricing/refetching or consuming rate-limit tokens: the original quote is immutable.
   const [prior]=await db.query('SELECT * FROM orders WHERE id=$1',[id]);
   if(prior){
    if(prior.request_hash!==requestHash)throw Object.assign(new Error('IDEMPOTENCY_CONFLICT'),{status:409});
    return response(prior.status==='creating'?{...prior,status:'pending'}:prior);
   }
+  await security.enforceOrderIpLimit(context?.client_ip_address||'');
+  const prelimPhone=normalizePhone(input.phone);
+  if(!prelimPhone)throw Object.assign(new Error('INVALID_ORDER'),{status:422,field:'phone'});
+  await security.enforceOrderPhoneLimit(prelimPhone);
   if(!carrier.configured())throw new Error('CARRIER_NOT_CONFIGURED');
   const order={...priceOrder(input,await getReferences()),carrierAccountKey:accountKey},reference='ARENA-'+id;
+  const windowSec=dedupWindowSec();
+  if(windowSec>0){
+   const cutoff=new Date(now().getTime()-windowSec*1000);
+   const recent=await db.query(
+    "SELECT id,order_data FROM orders WHERE created_at>$1 AND id<>$2 AND status IN ('creating','pending','accepted') AND order_data->>'phone'=$3 ORDER BY created_at DESC LIMIT 10",
+    [cutoff,id,order.phone]
+   );
+   const targetFp=contentFingerprint(order,accountKey);
+   if(recent.some(r=>r.order_data&&contentFingerprint(r.order_data,r.order_data.carrierAccountKey||legacyKey||accountKey)===targetFp)){
+    throw Object.assign(new Error('DUPLICATE_ORDER_RECENT'),{status:409});
+   }
+  }
   const rows=await db.query("INSERT INTO orders(id,reference,request_hash,receipt_hash,status,order_data,event_context) VALUES($1,$2,$3,$4,'creating',$5,$6) ON CONFLICT(id) DO NOTHING RETURNING *",
-   [id,reference,requestHash,hash(input.receiptToken),JSON.stringify(order),JSON.stringify(context)]);
+   [id,reference,requestHash,hash(input.receiptToken),JSON.stringify(order),JSON.stringify(isPlainObject(context)?context:{})]);
   if(!rows.length)return create(input,context);
   let tracking;
   try{tracking=await carrier.create({...order,reference});}
@@ -63,7 +99,10 @@ function createOrderService({db,carrier,legacyCarrier=null,env=process.env,fetch
   return response(await accept(rows[0],tracking));
  }
  async function receipt(id,token){
-  if(!UUID.test(id||'')||typeof token!=='string'||token.length>128)return null;
+  if((id!==undefined&&id!==null&&typeof id!=='string')||(token!==undefined&&token!==null&&typeof token!=='string')){
+   throw Object.assign(new Error('INVALID_INPUT_TYPE'),{status:422});
+  }
+  if(!isUuid(id)||typeof token!=='string'||!token||token.length>128)return null;
   const [row]=await db.query('SELECT * FROM orders WHERE id=$1 AND receipt_hash=$2',[id,hash(token)]);
   if(!row)return null;
   if(row.status!=='accepted')return response(row);
@@ -98,7 +137,7 @@ function createOrderService({db,carrier,legacyCarrier=null,env=process.env,fetch
   return {sent,failed,dead};
  }
  async function reconcilePending(id,tracking){
-  if(!UUID.test(id||'')||typeof tracking!=='string')throw Object.assign(new Error('INVALID_REQUEST'),{status:422});
+  if(!isUuid(id)||typeof tracking!=='string')throw Object.assign(new Error('INVALID_REQUEST'),{status:422});
   const [row]=await db.query("SELECT * FROM orders WHERE id=$1 AND status IN ('creating','pending')",[id]);
   if(!row)throw Object.assign(new Error('PENDING_ORDER_NOT_FOUND'),{status:404});
   const data=await carrierFor(row.order_data).info([tracking]),info=data[tracking]?.OrderInfo;
@@ -106,6 +145,7 @@ function createOrderService({db,carrier,legacyCarrier=null,env=process.env,fetch
   return response(await accept(row,tracking,eventDate(info.created_at)||now()));
  }
  async function syncOrders(){
+  await security.pruneExpiredBuckets();
   const rows=await db.query("SELECT * FROM orders WHERE status='accepted' AND tracking IS NOT NULL AND created_at>now()-interval '120 days' ORDER BY last_polled_at NULLS FIRST LIMIT 100");
   let updated=0,unavailable=0;
   const accounts=new Map();
@@ -147,9 +187,10 @@ function createOrderService({db,carrier,legacyCarrier=null,env=process.env,fetch
   const events=await db.query('SELECT state,count(*) AS count FROM meta_event_outbox GROUP BY state');
   const [queue]=await db.query("SELECT count(*) FILTER(WHERE state='pending')::integer AS pending,count(*) FILTER(WHERE state='dead')::integer AS dead,min(created_at) FILTER(WHERE state='pending') AS oldest_pending_at,max(sent_at) AS last_sent_at FROM meta_event_outbox");
   const jobs=await db.query('SELECT name,next_run_at,last_started_at,last_completed_at,last_error_code FROM integration_jobs ORDER BY name');
-  return {orders,events,queue,jobs};
+  const rateLimitAlerts=await security.alertMetrics();
+  return {orders,events,queue,jobs,security:rateLimitAlerts};
  }
  const maintenance=createMaintenance({db,refreshReferences,syncOrders,flushEvents});
- return {create,receipt,getReferences,refreshReferences,flushEvents,syncOrders,reconcilePending,metrics,runMaintenance:maintenance.run};
+ return {create,receipt,getReferences,refreshReferences,flushEvents,syncOrders,reconcilePending,metrics,runMaintenance:maintenance.run,security};
 }
 module.exports={createOrderService};

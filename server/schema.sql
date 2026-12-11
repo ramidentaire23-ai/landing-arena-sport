@@ -35,3 +35,25 @@ CREATE TABLE IF NOT EXISTS integration_jobs (
  last_completed_at timestamptz,
  last_error_code text
 );
+
+CREATE INDEX IF NOT EXISTS orders_created_at_idx ON orders(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+ bucket_key text PRIMARY KEY,
+ scope text NOT NULL,
+ subject_hash text NOT NULL,
+ tokens double precision NOT NULL,
+ last_allowed boolean NOT NULL DEFAULT true,
+ updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS rate_limit_buckets_updated_idx ON rate_limit_buckets(updated_at);
+
+CREATE TABLE IF NOT EXISTS security_rate_alerts (
+ alert_key text PRIMARY KEY,
+ scope text NOT NULL,
+ subject_hash text NOT NULL,
+ blocked_count integer NOT NULL DEFAULT 1,
+ first_triggered_at timestamptz NOT NULL DEFAULT now(),
+ last_triggered_at timestamptz NOT NULL DEFAULT now(),
+ notified_at timestamptz
+);

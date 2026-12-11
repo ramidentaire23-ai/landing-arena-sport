@@ -109,6 +109,24 @@
   if(s.startsWith('00213'))s='0'+s.slice(5);else if(s.startsWith('+213'))s='0'+s.slice(4);else if(/^213[567]/.test(s))s='0'+s.slice(3);
   return /^0[567]\d{8}$/.test(s)?s:null;
  }
+ function hasLeadingZeroBits(bytes,bits){
+  if(bits<=0)return true;
+  const fullBytes=bits>>3;
+  for(let i=0;i<fullBytes;i++)if(bytes[i]!==0)return false;
+  const rem=bits&7;
+  return rem===0?true:(bytes[fullBytes]>>(8-rem))===0;
+ }
+ async function solveChallengePow(challengeToken,phone,difficulty){
+  const enc=new TextEncoder(),prefix=challengeToken+':'+phone+':',batchSize=64;
+  let nonce=0;
+  while(true){
+   const batch=[];
+   for(let i=0;i<batchSize;i++)batch.push(crypto.subtle.digest('SHA-256',enc.encode(prefix+(nonce+i))));
+   const digests=await Promise.all(batch);
+   for(let i=0;i<batchSize;i++)if(hasLeadingZeroBits(new Uint8Array(digests[i]),difficulty))return String(nonce+i);
+   nonce+=batchSize;
+  }
+ }
  function showAccepted(result,draft){
   storageWrite('arena_order_receipt',{orderId:result.orderId,receiptToken:draft.receiptToken});
   sessionStorage.removeItem('arena_order_attempt');
@@ -123,13 +141,15 @@
   const input={clientName:$('clientNameInput').value.trim(),phone,variantId,quantity,wilayaId,deliveryType,
    stationCode:deliveryType==='desk'?$('stationSelect').value:'',communeZip:deliveryType==='home'?$('communeSelect').value:'',
    address:deliveryType==='home'?$('clientAddressInput').value.trim():''};
-  if(input.clientName.length<3){message('أدخل الاسم واللقب.');return;}
+  if(input.clientName.length<3||/[<>]/.test(input.clientName)){message('أدخل الاسم واللقب.');return;}
+  if(deliveryType==='home'&&/[<>]/.test(input.address)){message('أدخل عنوان التوصيل.');return;}
   const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(input)));
   const fingerprint=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
   let draft=storageRead('arena_order_attempt');
+  const draftExpired=draft&&(!draft.challengeToken||!draft.powNonce||(draft.expiresAt&&Date.now()>=Date.parse(draft.expiresAt)-30000));
   submitting=true;$('orderSubmitBtn').disabled=true;
   try{
-   if(draft&&draft.fingerprint!==fingerprint){
+   if(draft&&(draft.fingerprint!==fingerprint||draftExpired)){
     const check=await fetch('/api/orders/receipt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({orderId:draft.idempotencyKey,receiptToken:draft.receiptToken})});
     const old=await check.json();
     if(old.status==='accepted'){showAccepted(old,draft);return;}
@@ -137,15 +157,24 @@
     else{message('طلبك السابق ما زال قيد التحقق. انتظر التأكيد قبل إنشاء طلب آخر.');return;}
    }
    if(!draft){
+    const challengeRes=await fetch('/api/orders/challenge',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(challengeRes.status===429){message('طلبات كثيرة في وقت قصير. يرجى الانتظار قليلاً ثم المحاولة مجدداً.');return;}
+    if(!challengeRes.ok)throw new Error('CHALLENGE_UNAVAILABLE');
+    const challenge=await challengeRes.json();
+    const powNonce=await solveChallengePow(challenge.challengeToken,phone,Number(challenge.difficulty||0));
     const token=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-    draft={idempotencyKey:crypto.randomUUID(),receiptToken:token,fingerprint};storageWrite('arena_order_attempt',draft);
+    draft={idempotencyKey:challenge.orderId,challengeToken:challenge.challengeToken,powNonce,expiresAt:challenge.expiresAt,receiptToken:token,fingerprint};
+    storageWrite('arena_order_attempt',draft);
    }
    message('جارٍ تسجيل طلبك…');
    const res=await fetch('/api/orders',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({...input,idempotencyKey:draft.idempotencyKey,receiptToken:draft.receiptToken,eventSourceUrl:location.href,attribution:window.ArenaTracking?.get()||{}})});
+    body:JSON.stringify({...input,idempotencyKey:draft.idempotencyKey,challengeToken:draft.challengeToken,powNonce:draft.powNonce,receiptToken:draft.receiptToken,eventSourceUrl:location.href,attribution:window.ArenaTracking?.get()||{}})});
    const result=await res.json();
    if(res.ok&&result.status==='accepted'){showAccepted(result,draft);return;}
    if(result.status==='pending'||result.status==='creating'){message('استقبلنا طلبك وهو قيد التحقق. اضغط مجدداً بنفس المعلومات للتحقق من حالته. المرجع: '+result.reference);return;}
+   if(res.status===429){message('طلبات كثيرة في وقت قصير. يرجى الانتظار قليلاً ثم المحاولة مجدداً.');return;}
+   if(res.status===409&&result.error==='DUPLICATE_ORDER_RECENT'){sessionStorage.removeItem('arena_order_attempt');message('تم تسجيل طلب مطابق لهذا الرقم مؤخراً. سنتصل بك قريباً لتأكيده.');return;}
+   if(res.status===403){sessionStorage.removeItem('arena_order_attempt');message('انتهت صلاحية الجلسة. اضغط مجدداً لتأكيد الطلب.');return;}
    if(res.status===422){sessionStorage.removeItem('arena_order_attempt');message('لم يتم تسجيل الطلب. راجع معلوماتك وخيارات التوصيل ثم حاول مجدداً.');return;}
    message('تعذر التحقق من حالة الطلب. حاول مجدداً بنفس المعلومات.');
   }catch{message('تعذر التحقق من حالة الطلب بسبب الاتصال. حاول مجدداً بنفس المعلومات.');}

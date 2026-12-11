@@ -3,6 +3,8 @@ const {PGlite}=require('@electric-sql/pglite');
 const {migrate}=require('../server/db');
 const {createOrderService}=require('../server/orders');
 const {CarrierError}=require('../server/carrier');
+const {normalizePhone}=require('../server/domain');
+const {solvePow}=require('../server/security');
 const {randomUUID,randomBytes}=require('node:crypto');
 const references={
  wilayas:[{code:1,nom:'Adrar',is_active:1},{code:10,nom:'Bouira',is_active:1},{code:16,nom:'Alger',is_active:1},{code:49,nom:'Timimoun',is_active:1}],
@@ -25,4 +27,17 @@ async function fixture(extra={}){
  const service=createOrderService({db,carrier,env:{},fetcher:async()=>{throw new Error('EXTERNAL_REQUEST_FORBIDDEN_IN_FIXTURE');},...extra});
  return {pg,db,carrier,calls,infos,service,close:()=>pg.close()};
 }
-module.exports={fixture,input,context,references};
+async function signedOrderPost(base,extra={},headers={}){
+ const origin=headers.Origin||base;
+ const chRes=await fetch(base+'/api/orders/challenge',{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,...headers},body:'{}'});
+ if(!chRes.ok)return chRes;
+ const ch=await chRes.json();
+ const body=input({...extra,idempotencyKey:ch.orderId});
+ const powNonce=solvePow(ch.challengeToken,normalizePhone(body.phone),ch.difficulty);
+ return fetch(base+'/api/orders',{
+  method:'POST',
+  headers:{'Content-Type':'application/json',Origin:origin,...headers},
+  body:JSON.stringify({...body,challengeToken:ch.challengeToken,powNonce})
+ });
+}
+module.exports={fixture,input,context,references,signedOrderPost};

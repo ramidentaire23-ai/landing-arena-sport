@@ -35,6 +35,12 @@ function createCarrier(env=process.env,fetcher=fetch){
    throw new CarrierError('CARRIER_REJECTED');
   },
   info:trackings=>request('/api/public/get/trackings/info',{trackings}),
+  async deleteOrder(tracking){
+   if(typeof tracking!=='string'||!tracking.trim())throw new CarrierError('INVALID_TRACKING');
+   const data=await request('/api/public/delete/order',{tracking:tracking.trim()});
+   if(data&&data.success===false)throw new CarrierError('CARRIER_REJECTED');
+   return data;
+  },
   async references(){
    const wilayas=await request('/api/public/get/wilayas'),rawCommunes=await request('/api/public/get/communes'),
     desks=await request('/api/public/desks'),fees=await request('/api/public/fees');

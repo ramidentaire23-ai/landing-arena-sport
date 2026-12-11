@@ -62,10 +62,23 @@ const VARIANTS = {
   ]
  }
 };
-const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex');
+function isPlainObject(value) {
+ return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+function hash(value) {
+ if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+  throw Object.assign(new Error('INVALID_INPUT_TYPE'), { status: 422 });
+ }
+ return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const RECEIPT_TOKEN = /^[a-zA-Z0-9_-]{43,128}$/;
+const UNSAFE_TEXT = /[\u0000-\u001F\u007F<>]/;
+const isUuid = value => typeof value === 'string' && UUID.test(value);
+const isReceiptToken = value => typeof value === 'string' && RECEIPT_TOKEN.test(value);
 function normalizePhone(value) {
- let s=String(value||'').replace(/[\s().-]/g,'');
+ if (typeof value !== 'string') return null;
+ let s=value.replace(/[\s().-]/g,'');
  if(s.startsWith('00213')) s='0'+s.slice(5);
  else if(s.startsWith('+213')) s='0'+s.slice(4);
  else if(/^213[567]/.test(s)) s='0'+s.slice(3);
@@ -83,24 +96,29 @@ function publicReferences(ref) {
  }).filter(w=>Number.isFinite(w.homeFee)||Number.isFinite(w.deskFee))};
 }
 function priceOrder(input,refs) {
+ if(!isPlainObject(input)) fail('body');
  const clientName=typeof input.clientName==='string'?input.clientName.trim():'';
- if(clientName.length<3||clientName.length>255) fail('clientName');
+ if(clientName.length<3||clientName.length>255||UNSAFE_TEXT.test(clientName)) fail('clientName');
  const phone=normalizePhone(input.phone); if(!phone) fail('phone');
- const variant=VARIANTS[input.variantId]; if(!variant) fail('variantId');
+ if(typeof input.variantId!=='string'||!Object.hasOwn(VARIANTS,input.variantId)) fail('variantId');
+ const variant=VARIANTS[input.variantId];
  const quantity=input.quantity??1;
- if(!Number.isSafeInteger(quantity)||quantity<1||quantity>10) fail('quantity');
- const wilaya=refs.wilayas.find(w=>w.id===Number(input.wilayaId)); if(!wilaya) fail('wilayaId');
- if(!['home','desk'].includes(input.deliveryType)) fail('deliveryType');
+ if(typeof quantity!=='number'||!Number.isSafeInteger(quantity)||quantity<1||quantity>10) fail('quantity');
+ const rawWilayaId=typeof input.wilayaId==='number'?input.wilayaId:typeof input.wilayaId==='string'&&/^\d{1,3}$/.test(input.wilayaId.trim())?Number(input.wilayaId.trim()):NaN;
+ const wilaya=Number.isSafeInteger(rawWilayaId)?refs.wilayas.find(w=>w.id===rawWilayaId):null; if(!wilaya) fail('wilayaId');
+ if(typeof input.deliveryType!=='string'||!['home','desk'].includes(input.deliveryType)) fail('deliveryType');
  const shipping=input.deliveryType==='desk'?wilaya.deskFee:wilaya.homeFee;
  if(!Number.isFinite(shipping)||shipping<0) fail('deliveryType');
  let address,commune,stationCode='';
  if(input.deliveryType==='desk'){
+  if(typeof input.stationCode!=='string') fail('stationCode');
   const desk=wilaya.desks.find(d=>d.code===input.stationCode); if(!desk) fail('stationCode');
   stationCode=desk.code;address=desk.address||desk.name;commune=desk.commune||wilaya.name;
  }else{
+  if(typeof input.communeZip!=='string')fail('communeZip');
   const selected=wilaya.communes.find(c=>c.zip===input.communeZip);if(!selected)fail('communeZip');
   commune=selected.name;address=typeof input.address==='string'?input.address.trim():'';
-  if(address.length<5||address.length>255)fail('address');
+  if(address.length<5||address.length>255||UNSAFE_TEXT.test(address))fail('address');
  }
  return {clientName,phone,variant,quantity,wilayaId:wilaya.id,wilayaName:wilaya.name,deliveryType:input.deliveryType,
   commune,address,stationCode,unitPrice:2900,subtotal:2900*quantity,shipping,total:2900*quantity+shipping};
@@ -124,4 +142,4 @@ function historyKey(event){
  return event.event_key||({'Delivered':'livre','Livré':'livre','Uploaded to system':'upload','Validated':'customer_validation',
   'Out for delivery':'fdr_activated','Return received by partner':'livraison_echoue_recu','Amount received by partner':'validation_reception_cash_by_partener'}[event.event])||'unknown';
 }
-module.exports={VARIANTS,hash,UUID,normalizePhone,deskWilaya,publicReferences,priceOrder,metaEvent,eventDate,historyKey};
+module.exports={VARIANTS,isPlainObject,hash,UUID,isUuid,isReceiptToken,normalizePhone,deskWilaya,publicReferences,priceOrder,metaEvent,eventDate,historyKey};
